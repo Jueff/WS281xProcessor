@@ -61,6 +61,8 @@ private:
   inline void stopRepeaterSM();
 
 public:
+  static constexpr uint8_t MAX_LEDS_TO_READ = 10;   // limited by the bit counter constants of the receiver pio program
+
   WS281xProcessor();
   ~WS281xProcessor();
 

@@ -25,7 +25,10 @@ LEDReceiver::LEDReceiver(uint8_t* ledData, uint8_t ledsToRead, uint8_t ledsToSki
     ledDataPrevious = (uint8_t*)malloc(ledDataLen);
     memset(ledDataPrevious, 0, ledDataLen);
 
-    ledDataReceived = (WS281xBase::RGBLED*)malloc(ledsToRead);
+    ledDataBuffer = (uint8_t*)malloc(ledDataLen);
+    memset(ledDataBuffer, 0, ledDataLen);
+
+    ledDataReceived = (WS281xBase::RGBLED*)malloc(ledsToRead * sizeof(WS281xBase::RGBLED));
 
     state = State::Unknown;
     defaultReconnectCycles = DEFAULT_RECONNECT_CYCLES;
@@ -35,6 +38,12 @@ LEDReceiver::LEDReceiver(uint8_t* ledData, uint8_t ledsToRead, uint8_t ledsToSki
     dataChanged = false;
     errorDetected = false;
     dataAvailable = false;
+    errorSeen = false;
+    reconnectCycles = defaultReconnectCycles;
+    lastDataMillis = millis();
+    lastErrorMillis = 0;
+    dataReceivedMillis = 0;
+    dataChangedMillis = 0;
 
     pWs281xProcessor = new WS281xProcessor();
     pWs281xProcessor->registerReceiveErrorCallback([this]() { this->WS281xProcessor_ReceiveError(); });
@@ -44,6 +53,19 @@ LEDReceiver::LEDReceiver(uint8_t* ledData, uint8_t ledsToRead, uint8_t ledsToSki
 
 LEDReceiver::~LEDReceiver()
 {
+    // stop the interrupt handlers first, they access this instance
+    if (pWs281xProcessor) 
+    {
+        delete pWs281xProcessor;
+        pWs281xProcessor = nullptr;
+    }
+
+    if (ledDataBuffer)
+    {
+        free(ledDataBuffer);
+        ledDataBuffer = nullptr;
+    }
+
     if (ledDataPrevious)
     {
         free(ledDataPrevious);
@@ -54,12 +76,6 @@ LEDReceiver::~LEDReceiver()
     {
       free(ledDataReceived);
       ledDataReceived = nullptr;
-    }
-
-    if (pWs281xProcessor) 
-    {
-        delete pWs281xProcessor;
-        pWs281xProcessor = nullptr;
     }
 }
 
@@ -87,15 +103,26 @@ bool LEDReceiver::hasDataChanged()
 
 void LEDReceiver::loop()
 {
+    // signed difference, because lastDataMillis is in the future while waiting for stable data after a reconnect
+    bool timedOut = noDataTimeout != 0 && (int32_t)(millis() - lastDataMillis) >= (int32_t)noDataTimeout;
+
     if (errorDetected) 
     {
         // Serial.println("*** errorDetected ***");
         errorDetected = false;
-        state = State::Error;
+        errorSeen = true;
+        lastErrorMillis = millis();
+        if (!timedOut) state = State::Error;
     }
-    if (noDataTimeout!=0 && (millis() - lastDataMillis) >= noDataTimeout) 
+    if (timedOut) 
     {
-        auto newStatus = errorDetected ? State::Error : State::Offline;
+        // without valid data distinguish between incomplete/disturbed data and no data at all
+        auto newStatus = State::Offline;
+        if (errorSeen && (millis() - lastErrorMillis) < noDataTimeout)
+        {
+            newStatus = pWs281xProcessor->notEnoughData() ? State::DataMissing : State::Error;
+        }
+        else errorSeen = false;
         if (state != newStatus)
         {
             state = newStatus;
@@ -123,16 +150,16 @@ void LEDReceiver::loop()
             reconnectCycles = defaultReconnectCycles;
             lastDataMillis = millis() + 200;
         }
-        if (millis() >= lastDataMillis) 
+        if ((int32_t)(millis() - lastDataMillis) >= 0) 
         {
             lastDataMillis = millis();
             for (auto cnt = 0; cnt < (uint8_t)(ledDataLen/3); cnt++)
             {
-                ledData[cnt * 3] = ledDataReceived[cnt].colors.r;
-                ledData[cnt * 3 + 1] = ledDataReceived[cnt].colors.g;
-                ledData[cnt * 3 + 2] = ledDataReceived[cnt].colors.b;
+                ledDataBuffer[cnt * 3] = ledDataReceived[cnt].colors.r;
+                ledDataBuffer[cnt * 3 + 1] = ledDataReceived[cnt].colors.g;
+                ledDataBuffer[cnt * 3 + 2] = ledDataReceived[cnt].colors.b;
             }
-            bool dataSame = memcmp(ledData, ledDataPrevious, ledDataLen) == 0;
+            bool dataSame = memcmp(ledDataBuffer, ledDataPrevious, ledDataLen) == 0;
 
             if (reconnectCycles > 0) 
             {
@@ -143,7 +170,7 @@ void LEDReceiver::loop()
                 }
                 else
                 {
-                    memcpy(ledDataPrevious, ledData, ledDataLen);
+                    memcpy(ledDataPrevious, ledDataBuffer, ledDataLen);
                     reconnectCycles = defaultReconnectCycles;
                 }
             }
@@ -157,7 +184,9 @@ void LEDReceiver::loop()
                 }
                 if (!dataSame) 
                 {
-                    memcpy(ledDataPrevious, ledData, ledDataLen);
+                    // only here the data are stable and visible for the application
+                    memcpy(ledDataPrevious, ledDataBuffer, ledDataLen);
+                    memcpy(ledData, ledDataBuffer, ledDataLen);
                     dataChanged = true;
                     dataChangedMillis = millis();
                 }
