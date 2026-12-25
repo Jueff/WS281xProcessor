@@ -50,10 +50,12 @@ private:
   State state;
   bool isOnline;
   bool dataChanged;
-  bool dataAvailable;
-  bool errorDetected;
+  volatile bool dataAvailable;    // set by interrupt handler
+  volatile bool errorDetected;    // set by interrupt handler
+  bool errorSeen;
   uint8_t reconnectCycles;
   unsigned long lastDataMillis;
-  unsigned long dataReceivedMillis;
+  unsigned long lastErrorMillis;
+  volatile unsigned long dataReceivedMillis;
   unsigned long dataChangedMillis;
 };

@@ -13,7 +13,7 @@
 #include <functional>
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
-#include "ws281xProcessor.h"
+#include "WS281xProcessor.h"
 #include "WS281xBase.h"
 #include "ws281xReceiver.pio.h"
 #include "ws281xRepeater.pio.h"
@@ -47,18 +47,15 @@ void ws281xReceiver_pio1_irq0_handler()
 {
   resetCnt = millis();
 
-  if (pio_interrupt_get(pio1, 2))
+  if (pio_interrupt_get(pio1, 2))   // reset detected before all bits have been read
   {
-    if (pio_interrupt_get(pio1, 3))
+    auto proc = (WS281xProcessor*)ws281xProcessor_instance;
+    if (proc != NULL)
     {
-      auto proc = (WS281xProcessor*)ws281xProcessor_instance;
-      if (proc != NULL)
-      {
-        proc->reset();
-        proc->notifyReceiveError();
-      }
-      WS281xProcessor_ReceiveError();
+      proc->reset();
+      proc->notifyReceiveError();
     }
+    if (WS281xProcessor_ReceiveError) WS281xProcessor_ReceiveError();
   }
   else if (pio_interrupt_get(pio1, 1))
   {
@@ -108,6 +105,11 @@ void WS281xProcessor::init(uint8_t dataInPin, uint8_t sidesetPin, uint8_t dataOu
   if (this->ledsToSkip != 0 || this->ledsToRead != 0)
   {
     panic("Cannot init WS281x processor twice!");
+    return;
+  }
+  if (ledsToRead == 0 || ledsToRead > MAX_LEDS_TO_READ)
+  {
+    panic("WS281x processor: unsupported number of LEDs to read");
     return;
   }
   this->ledsToSkip = ledsToSkip;
@@ -174,7 +176,7 @@ void WS281xProcessor::init(uint8_t dataInPin, uint8_t sidesetPin, uint8_t dataOu
 }
 
 const WS281xBase::RGBLED WS281xProcessor::getLED(uint8_t idx) const {
-  if (idx > ledsToRead) return ledStateToLED(0);
+  if (idx >= ledsToRead) return ledStateToLED(0);
   return ledStateToLED(*(led_state_address + idx));
 }
 
@@ -242,11 +244,11 @@ constexpr const uint WS281xProcessor::shift(const uint val)
 }
 
 constexpr std::pair<uint, uint> WS281xProcessor::getBitOffsets(uint numLeds) {
-  const char constParts[] = { 0,12,12,18,12,15,18,21,12,27,15,17 };
-  const char shiftParts[] = { 1, 1, 2, 2, 3, 3, 3, 3, 4, 3, 4, 0 };
+  const char constParts[] = { 0,12,12,18,12,15,18,21,12,27,15 };
+  const char shiftParts[] = { 1, 1, 2, 2, 3, 3, 3, 3, 4, 3, 4 };
   uint constPart = 0;
   uint shiftPart = 0;
-  if (numLeds <= 11) {
+  if (numLeds <= MAX_LEDS_TO_READ) {
     constPart = constParts[numLeds];
     shiftPart = shiftParts[numLeds];
   }
