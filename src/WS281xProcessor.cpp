@@ -117,7 +117,7 @@ void WS281xProcessor::init(uint8_t dataInPin, uint8_t sidesetPin, uint8_t dataOu
     panic("Cannot init WS281x processor twice!");
     return;
   }
-  if (ledsToRead == 0 || ledsToRead > MAX_LEDS_TO_READ)
+  if (!isSupportedLedCount(ledsToRead))
   {
     panic("WS281x processor: unsupported number of LEDs to read");
     return;
@@ -262,14 +262,15 @@ constexpr const uint WS281xProcessor::shift(const uint val)
   return 0;
 }
 
+// constPart << shiftPart = numLeds * 24, constPart has max. 5 bits. The shift must not be 0, the pio would shift 32 bits
 constexpr std::pair<uint, uint> WS281xProcessor::getBitOffsets(uint numLeds) {
-  const char constParts[] = { 0,12,12,18,12,15,18,21,12,27,15 };
-  const char shiftParts[] = { 1, 1, 2, 2, 3, 3, 3, 3, 4, 3, 4 };
-  uint constPart = 0;
-  uint shiftPart = 0;
-  if (numLeds <= MAX_LEDS_TO_READ) {
-    constPart = constParts[numLeds];
-    shiftPart = shiftParts[numLeds];
+  if (!isSupportedLedCount(numLeds)) return std::make_pair(0u, 1u);
+  uint constPart = numLeds * 12;
+  uint shiftPart = 1;
+  while (constPart > 31)
+  {
+    constPart >>= 1;
+    shiftPart++;
   }
   return std::make_pair(constPart, shiftPart);
 }

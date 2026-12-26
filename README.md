@@ -13,6 +13,10 @@ This library provides classes for handling WS281x LED signals on RP2040 microcon
 
 * **WS2812Sender**: Class for sending WS2812 LED data using PIO on RP2040 microcontrollers. It initializes a PIO state machine to output LED signals on a specified pin and provides methods to set the color of a status LED in RGB or HSV formats.
 
+### Number of LEDs
+
+A module can read 1 to 10, 12, 14, 16, 18, 20, 24, 28 or 32 LEDs (`ledsToRead`), since version 1.2.0. Up to version 1.1.1 the maximum was 10. Other values stop the program with a message.
+
 # License / Lizenz #
 EN: This module is licensed under the Business Source License 1.1 (BSL). Non-commercial use is permitted. Commercial use requires prior authorization. On December 31 2035 this code will convert to LGPL-2.1. See LICENSE.txt for details.
 
