@@ -13,6 +13,43 @@ This library provides classes for handling WS281x LED signals on RP2040 microcon
 
 * **WS2812Sender**: Class for sending WS2812 LED data using PIO on RP2040 microcontrollers. It initializes a PIO state machine to output LED signals on a specified pin and provides methods to set the color of a status LED in RGB or HSV formats.
 
+## Usage
+
+```cpp
+#include "LEDReceiver.h"
+
+const uint LEDS = 2;                      // LEDs used by this module
+uint8_t ledData[LEDS * 3];
+LEDReceiver* receiver;
+
+void setup() {
+  // the LEDs behind the skipped ones are forwarded to pin 14, the first LED of the output is the status LED
+  receiver = new LEDReceiver(ledData, LEDS, LEDS - 1, 15, 14);
+}
+
+void loop() {
+  receiver->loop();
+  if (receiver->hasDataChanged()) {       // reading resets the flag, call it only once per loop()
+    // use ledData
+  }
+}
+```
+
+Requires an RP2040 with the Arduino-Pico core (earlephilhower).
+
+## Release notes
+
+### 1.1.1
+
+- No hang after a frame which ends within the data of an LED.
+- No crash at startup if old data are left in the PIO.
+- Only complete frames with the correct assignment to the LEDs are delivered, also if interrupts were blocked, e.g. by writing the flash. After an error the next frame is only used for synchronization.
+- Fixed a heap overflow, the reconnect filter and the error reporting.
+- `delete` of a receiver stops interrupts and DMA first.
+- The public interface is unchanged.
+
+Known limitation: if interrupts are blocked for a long time, the LEDs may originate from two successive frames. The assignment to the LEDs is still correct.
+
 # License / Lizenz #
 EN: This module is licensed under the Business Source License 1.1 (BSL). Non-commercial use is permitted. Commercial use requires prior authorization. On December 31 2035 this code will convert to LGPL-2.1. See LICENSE.txt for details.
 
