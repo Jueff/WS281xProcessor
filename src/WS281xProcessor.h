@@ -70,7 +70,16 @@ private:
   friend void ws281xReceiver_pio1_irq0_handler();
 
 public:
-  static constexpr uint8_t MAX_LEDS_TO_READ = 10;   // limited by the bit counter constants of the receiver pio program
+  static constexpr uint8_t MAX_LEDS_TO_READ = 32;
+
+  // Supported numbers of LEDs: 1-10, 12, 14, 16, 18, 20, 24, 28 and 32. The pio program calculates the number of bits by a
+  // 5 bit constant which is shifted left, this is not possible for other numbers
+  static constexpr bool isSupportedLedCount(uint numLeds)
+  {
+    if (numLeds == 0 || numLeds > MAX_LEDS_TO_READ) return false;
+    while ((numLeds & 1) == 0) numLeds >>= 1;
+    return numLeds < 11;    // 11 * 3 (24 bits = 3 << 3) needs more than 5 bits
+  }
 
   WS281xProcessor();
   ~WS281xProcessor();

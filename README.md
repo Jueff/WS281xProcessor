@@ -37,7 +37,19 @@ void loop() {
 
 Requires an RP2040 with the Arduino-Pico core (earlephilhower).
 
+A module can read 1 to 10, 12, 14, 16, 18, 20, 24, 28 or 32 LEDs. Other values stop the program with a message, this can be checked at compile time:
+
+```cpp
+#include "WS281xProcessor.h"
+static_assert(WS281xProcessor::isSupportedLedCount(LEDS), "number of LEDs is not supported");
+```
+
 ## Release notes
+
+### 1.2.0
+
+- Up to 32 LEDs can be read, the maximum was 10 before.
+- New: `WS281xProcessor::isSupportedLedCount()`
 
 ### 1.1.1
 
