@@ -42,7 +42,10 @@ private:
   dma_channel_config dma_ctrl_conf;
   dma_channel_config dma_gather_conf;
 
-  volatile uint32_t* led_state_address;
+  volatile uint32_t* led_state_address;   // written by DMA
+  uint32_t* led_state_complete;           // copy of the last completely received frame
+  bool initialized;
+  volatile bool synchronized;             // true if the DMA transfer starts with the first LED of a frame
   uint8_t ledsToSkip;
   uint8_t ledsToRead;
   WS281xColorMapping color_mapping;
@@ -59,6 +62,12 @@ private:
   inline void initSMConfig_repeater(uint8_t dataInPin, uint8_t sidesetPin, uint8_t dataOutPin);
   inline void runRepeaterSM();
   inline void stopRepeaterSM();
+  void stopDMA();
+  void restartDMA();
+  bool isBetweenFrames() const;
+  bool synchronize();
+  bool takeFrame();
+  friend void ws281xReceiver_pio1_irq0_handler();
 
 public:
   static constexpr uint8_t MAX_LEDS_TO_READ = 10;   // limited by the bit counter constants of the receiver pio program

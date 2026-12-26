@@ -13,6 +13,9 @@
 #include <functional>
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
+#include "hardware/gpio.h"
+#include "hardware/sync.h"
+#include "hardware/structs/iobank0.h"
 #include "WS281xProcessor.h"
 #include "WS281xBase.h"
 #include "ws281xReceiver.pio.h"
@@ -24,17 +27,19 @@
 // Globale Variablen
 void* ws281xProcessor_instance = NULL;
 uint32_t resetCnt = 0;
-static uint32_t ws281xRepeater_repeater_led_val = 0;
-static uint32_t ws281xRepeater_bits_to_write = 24;
+static volatile uint32_t ws281xRepeater_repeater_led_val = 0;
+static volatile uint32_t ws281xRepeater_bits_to_write = 0;
 
 // IRQ Handler Implementierungen
 void ws281xRepeater_pio_irq0_handler()
 {
-  ws281xRepeater_bits_to_write = pio0->rxf[0];
-  if (ws281xRepeater_bits_to_write != 0)
+  // this handler is also called to fill the tx fifo, an empty rx fifo would return an old, undefined value
+  if (!pio_sm_is_rx_fifo_empty(pio0, 0))
   {
-    if (ws281xProcessor_instance != NULL) ((WS281xProcessor*)ws281xProcessor_instance)->reset();
-    WS281xProcessor_ReceiveError();
+    // Number of bits which are missing for the following modules. This doesn't affect the receiver,
+    // it detects incomplete data for this module on its own
+    ws281xRepeater_bits_to_write = pio0->rxf[0];
+    if (ws281xRepeater_bits_to_write != 0 && WS281xProcessor_ReceiveError) WS281xProcessor_ReceiveError();
   }
 
   if (!pio_sm_is_tx_fifo_full(pio0, 0))
@@ -47,9 +52,13 @@ void ws281xReceiver_pio1_irq0_handler()
 {
   resetCnt = millis();
 
-  if (pio_interrupt_get(pio1, 2))   // reset detected before all bits have been read
+  // clear the flags before they are processed, otherwise an event which occurs meanwhile is lost
+  const uint32_t flags = pio1->irq & 0x0e;
+  pio1->irq = flags;
+
+  auto proc = (WS281xProcessor*)ws281xProcessor_instance;
+  if (flags & (1u << 2))   // reset detected before all bits have been read
   {
-    auto proc = (WS281xProcessor*)ws281xProcessor_instance;
     if (proc != NULL)
     {
       proc->reset();
@@ -57,35 +66,35 @@ void ws281xReceiver_pio1_irq0_handler()
     }
     if (WS281xProcessor_ReceiveError) WS281xProcessor_ReceiveError();
   }
-  else if (pio_interrupt_get(pio1, 1))
+  else if (flags & (1u << 1))
   {
-    auto proc = (WS281xProcessor*)ws281xProcessor_instance;
     if (proc != NULL)
     {
-      proc->startGatherDma();
+      if (!proc->takeFrame()) return;
       proc->notifyDataReceived();
     }
-    WS281xProcessor_DataReceived();
+    if (WS281xProcessor_DataReceived) WS281xProcessor_DataReceived();
   }
-
-  pio_interrupt_clear(pio1, 1);
-  pio_interrupt_clear(pio1, 2);
-  pio_interrupt_clear(pio1, 3);
 }
 
 // Methodenimplementierungen
 WS281xProcessor::WS281xProcessor()
-  : led_state_address(nullptr), ledsToSkip(0), ledsToRead(0), statusLEDActive(false)
+  : offset_receiver(0), sm_receiver(-1), offset_repeater(0), sm_repeater(0), dma_ctrl_chan(0), dma_gather_chan(0),
+    led_state_address(nullptr), led_state_complete(nullptr), initialized(false), synchronized(false),
+    ledsToSkip(0), ledsToRead(0), color_mapping(GRB), statusLEDActive(false)
 {
 }
 
 WS281xProcessor::~WS281xProcessor() {
+  if (!initialized) return;
+
+  // no interrupt handler must use this instance any longer
+  irq_set_enabled(PIO1_IRQ_0, false);
   pio_sm_set_enabled(pio1, sm_receiver, false);
   stopRepeaterSM();
+  if (ws281xProcessor_instance == this) ws281xProcessor_instance = NULL;
 
-  channel_config_set_chain_to(&dma_gather_conf, dma_gather_chan);
-  dma_channel_abort(dma_ctrl_chan);
-  dma_channel_abort(dma_gather_chan);
+  stopDMA();
 
   dma_channel_unclaim(dma_ctrl_chan);
   dma_channel_unclaim(dma_gather_chan);
@@ -96,7 +105,8 @@ WS281xProcessor::~WS281xProcessor() {
   pio_remove_program(pio0, &ws281xRepeater_program, offset_repeater);
   pio_sm_unclaim(pio0, sm_repeater);
 
-  if (led_state_address) free((void*)led_state_address);
+  free((void*)led_state_address);
+  free(led_state_complete);
   // TODO: Deinit GPIO
 }
 
@@ -115,7 +125,13 @@ void WS281xProcessor::init(uint8_t dataInPin, uint8_t sidesetPin, uint8_t dataOu
   this->ledsToSkip = ledsToSkip;
   this->ledsToRead = ledsToRead;
   this->statusLEDActive = statusLEDActive;
-  this->led_state_address = (uint32_t*)malloc(ledsToRead * sizeof(uint32_t));
+  this->led_state_address = (uint32_t*)calloc(ledsToRead, sizeof(uint32_t));
+  this->led_state_complete = (uint32_t*)calloc(ledsToRead, sizeof(uint32_t));
+  if (led_state_address == nullptr || led_state_complete == nullptr)
+  {
+    panic("WS281x processor: out of memory");
+    return;
+  }
   this->color_mapping = mapping;
   ws281xProcessor_instance = this;
 
@@ -165,7 +181,11 @@ void WS281xProcessor::init(uint8_t dataInPin, uint8_t sidesetPin, uint8_t dataOu
   init_receiverGPIO(dataInPin, sidesetPin);
   initSMConfig(dataInPin, sidesetPin, dataOutPin);
   initDMA();
+  restartDMA();
+  synchronized = true;    // the state machine waits for the start of a frame
+  initialized = true;
 
+  pio1->irq = 0x0e;       // clear old events
   irq_set_exclusive_handler(PIO1_IRQ_0, ws281xReceiver_pio1_irq0_handler);
   pio_set_irq0_source_enabled(pio1, pis_interrupt1, true);
   pio_set_irq0_source_enabled(pio1, pis_interrupt2, true);
@@ -177,11 +197,10 @@ void WS281xProcessor::init(uint8_t dataInPin, uint8_t sidesetPin, uint8_t dataOu
 
 const WS281xBase::RGBLED WS281xProcessor::getLED(uint8_t idx) const {
   if (idx >= ledsToRead) return ledStateToLED(0);
-  return ledStateToLED(*(led_state_address + idx));
+  return ledStateToLED(led_state_complete[idx]);
 }
 
 const void WS281xProcessor::startGatherDma() {
-  channel_config_set_chain_to(&dma_gather_conf, dma_gather_chan);
   resetRxBuffer();
 }
 
@@ -257,10 +276,13 @@ constexpr std::pair<uint, uint> WS281xProcessor::getBitOffsets(uint numLeds) {
 
 const void WS281xProcessor::getLEDs(RGBLED* leds)
 {
+  // all LEDs have to be from the same frame
+  const uint32_t irq = save_and_disable_interrupts();
   for (uint i = 0; i < this->ledsToRead; i++)
   {
-    leds[i] = this->ledStateToLED(*(led_state_address + i));
+    leds[i] = this->ledStateToLED(led_state_complete[i]);
   }
+  restore_interrupts(irq);
 }
 
 const uint WS281xProcessor::getLedsToRead() const
@@ -304,11 +326,81 @@ void WS281xProcessor::setRepeaterLEDColor(uint8_t r, uint8_t g, uint8_t b)
 
 void WS281xProcessor::resetRxBuffer()
 {
-  dma_channel_abort(dma_ctrl_chan);
-  dma_channel_abort(dma_gather_chan);
+  if (!initialized) return;
+  const uint32_t irq = save_and_disable_interrupts();
+  synchronized = synchronize();
+  restore_interrupts(irq);
+}
+
+// Stops both DMA channels. They restart each other, so they have to be disabled before they are aborted.
+// Otherwise the abort waits endlessly for a channel which has just been started again.
+void WS281xProcessor::stopDMA()
+{
+  const uint32_t mask = (1u << dma_ctrl_chan) | (1u << dma_gather_chan);
+  hw_clear_bits(&dma_hw->ch[dma_ctrl_chan].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+  hw_clear_bits(&dma_hw->ch[dma_gather_chan].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+  dma_hw->abort = mask;
+  while (dma_hw->abort & mask) tight_loop_contents();
+  while (dma_channel_is_busy(dma_ctrl_chan) || dma_channel_is_busy(dma_gather_chan)) tight_loop_contents();
+}
+
+// The next received LED is stored as the first one
+void WS281xProcessor::restartDMA()
+{
+  stopDMA();
   while (!pio_sm_is_rx_fifo_empty(pio1, sm_receiver)) pio_sm_get(pio1, sm_receiver);
-  dma_channel_start(dma_ctrl_chan);
-  dma_channel_start(dma_gather_chan);
+  dma_channel_set_trans_count(dma_ctrl_chan, 1, false);
+  dma_channel_set_config(dma_ctrl_chan, &dma_ctrl_conf, false);
+  dma_channel_set_write_addr(dma_gather_chan, led_state_address, false);
+  dma_channel_set_trans_count(dma_gather_chan, ledsToRead, false);
+  dma_channel_set_config(dma_gather_chan, &dma_gather_conf, true);
+}
+
+// True if all LEDs of this module have been read and the state machine waits for the end of the frame
+bool WS281xProcessor::isBetweenFrames() const
+{
+  const uint pc = pio_sm_get_pc(pio1, sm_receiver) - offset_receiver;
+  return pc < ws281xReceiver_offset_num_bits_const_1 || pc >= ws281xReceiver_program.length - 2u;
+}
+
+// Restarts the DMA transfer. Returns false if a frame was received meanwhile. The interrupt handler can be delayed, e.g. by
+// flash accesses, then the restart may happen within the next frame and the data would be assigned to the wrong LEDs.
+bool WS281xProcessor::synchronize()
+{
+  if (isBetweenFrames())
+  {
+    restartDMA();
+    if (isBetweenFrames())
+    {
+      pio1->irq = 1u << 1;    // a frame which was completed before the restart must not be used
+      return true;
+    }
+  }
+  const uint dataInPin = (sm_conf.execctrl & PIO_SM0_EXECCTRL_JMP_PIN_BITS) >> PIO_SM0_EXECCTRL_JMP_PIN_LSB;
+  const uint32_t edge = GPIO_IRQ_EDGE_RISE << (4 * (dataInPin % 8));
+  iobank0_hw->intr[dataInPin / 8] = edge;
+  restartDMA();
+  busy_wait_us_32(12);    // longer than the pause which is detected as end of a frame
+  if (iobank0_hw->intr[dataInPin / 8] & edge) return false;
+  pio1->irq = 1u << 1;
+  return true;
+}
+
+// Called if all LEDs of a frame have been read. Returns false if the data can't be used
+bool WS281xProcessor::takeFrame()
+{
+  if (!synchronized)
+  {
+    // The transfer was restarted while a frame was received, so this frame is only used to synchronize. The DMA counter
+    // has its start value if the next LED is stored as the first one. It doesn't tell whether no or all LEDs have been
+    // stored since the restart, therefore the buffer may still contain old data.
+    const bool aligned = isBetweenFrames() && pio_sm_is_rx_fifo_empty(pio1, sm_receiver)
+                         && dma_hw->ch[dma_gather_chan].transfer_count == ledsToRead;
+    synchronized = aligned || synchronize();
+    return false;
+  }
+  for (uint i = 0; i < ledsToRead; i++) led_state_complete[i] = led_state_address[i];
+  return true;
 }
 
 void WS281xProcessor::reset()
@@ -368,8 +460,6 @@ void WS281xProcessor::initDMA() {
     this->ledsToRead,
     false
   );
-
-  dma_channel_start(dma_ctrl_chan);
 }
 
 void WS281xProcessor::runSM(uint8_t dataInPin)
@@ -425,6 +515,7 @@ void WS281xProcessor::runRepeaterSM() {
   pio_sm_exec_wait_blocking(pio0, sm_repeater, pio_encode_mov(pio_x, pio_osr));
   pio_sm_exec_wait_blocking(pio0, sm_repeater, pio_encode_mov(pio_isr, pio_x));
 
+  ws281xRepeater_bits_to_write = 0;
   irq_set_enabled(PIO0_IRQ_0, true);
 
   pio_sm_set_enabled(pio0, sm_repeater, true);
